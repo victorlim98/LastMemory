@@ -1,0 +1,49 @@
+{
+  "entities": {
+    "DiaryEntry": {
+      "title": "Diary Entry",
+      "description": "A user's diary entry translated into classical Chinese.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "The user ID of the author."
+        },
+        "timestamp": {
+          "type": "number",
+          "description": "The timestamp of the entry in milliseconds."
+        },
+        "shichenName": {
+          "type": "string",
+          "description": "The name of the traditional Chinese hour (Shichen)."
+        },
+        "mood": {
+          "type": "string",
+          "enum": ["凶", "平", "吉"],
+          "description": "The user's mood."
+        },
+        "originalText": {
+          "type": "string",
+          "description": "The original text written by the user."
+        },
+        "classicalText": {
+          "type": "string",
+          "description": "The translated classical Chinese text."
+        },
+        "commentary": {
+          "type": "string",
+          "description": "The AI commentary."
+        }
+      },
+      "required": ["uid", "timestamp", "shichenName", "mood", "classicalText"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/entries/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/DiaryEntry"
+      },
+      "description": "Stores the diary entries for a specific user."
+    }
+  }
+}

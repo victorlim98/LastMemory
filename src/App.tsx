@@ -4,56 +4,132 @@ import { getCurrentShichen, Shichen } from './lib/shichen';
 import { DiaryEntry, Mood } from './types';
 import { generateDiaryReview } from './services/ai';
 import { cn } from './lib/utils';
-import { Feather, Loader2, BookOpen, ChevronLeft, ChevronRight, Calendar as CalendarIcon } from 'lucide-react';
+import { Feather, Loader2, BookOpen, ChevronLeft, ChevronRight, Calendar as CalendarIcon, LogOut } from 'lucide-react';
 import { format, isSameDay, startOfMonth, endOfMonth, eachDayOfInterval, addMonths, subMonths, startOfWeek, endOfWeek, isToday } from 'date-fns';
+import { auth, db, signInWithGoogle, logout } from './firebase';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import { collection, query, orderBy, onSnapshot, addDoc, serverTimestamp } from 'firebase/firestore';
+
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string;
+    email?: string | null;
+    emailVerified?: boolean;
+    isAnonymous?: boolean;
+    tenantId?: string | null;
+    providerInfo: {
+      providerId: string;
+      displayName: string | null;
+      email: string | null;
+      photoUrl: string | null;
+    }[];
+  }
+}
+
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo: auth.currentUser?.providerData.map(provider => ({
+        providerId: provider.providerId,
+        displayName: provider.displayName,
+        email: provider.email,
+        photoUrl: provider.photoURL
+      })) || []
+    },
+    operationType,
+    path
+  }
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
 
 export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  
   const [currentShichen, setCurrentShichen] = useState<Shichen>(getCurrentShichen());
   const [entries, setEntries] = useState<DiaryEntry[]>([]);
   const [mood, setMood] = useState<Mood | null>(null);
   const [text, setText] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState<'write' | 'recent' | 'history'>('write');
+  const [showLogout, setShowLogout] = useState(false);
 
   // Calendar State
   const [selectedDate, setSelectedDate] = useState<Date>(new Date());
   const [currentMonth, setCurrentMonth] = useState<Date>(startOfMonth(new Date()));
 
-  // Load entries from local storage
+  // Auth Listener
   useEffect(() => {
-    const saved = localStorage.getItem('lastmemory_entries');
-    if (saved) {
-      try {
-        setEntries(JSON.parse(saved));
-      } catch (e) {
-        console.error("Failed to parse entries", e);
-      }
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setIsAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Load entries from Firestore
+  useEffect(() => {
+    if (!isAuthReady || !user) {
+      setEntries([]);
+      return;
     }
+
+    const path = `users/${user.uid}/entries`;
+    const q = query(collection(db, path), orderBy('timestamp', 'desc'));
     
-    // Update shichen every minute
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const loadedEntries: DiaryEntry[] = [];
+      snapshot.forEach((doc) => {
+        loadedEntries.push({ id: doc.id, ...doc.data() } as DiaryEntry);
+      });
+      setEntries(loadedEntries);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    });
+
+    return () => unsubscribe();
+  }, [user, isAuthReady]);
+
+  // Update shichen every minute
+  useEffect(() => {
     const interval = setInterval(() => {
       setCurrentShichen(getCurrentShichen());
     }, 60000);
     return () => clearInterval(interval);
   }, []);
 
-  // Save entries to local storage
-  useEffect(() => {
-    localStorage.setItem('lastmemory_entries', JSON.stringify(entries));
-  }, [entries]);
-
   const handleSubmit = async () => {
     if (!mood) {
       alert("請選擇當下心境（凶、平、吉）");
       return;
     }
+    if (!user) return;
 
     setIsSubmitting(true);
     try {
       const aiResponse = await generateDiaryReview(text, mood, currentShichen.name);
       
-      const newEntry: DiaryEntry = {
-        id: Date.now().toString(),
+      const newEntry = {
+        uid: user.uid,
         timestamp: Date.now(),
         shichenName: currentShichen.name,
         mood,
@@ -62,7 +138,13 @@ export default function App() {
         commentary: aiResponse.commentary,
       };
 
-      setEntries([newEntry, ...entries]);
+      const path = `users/${user.uid}/entries`;
+      try {
+        await addDoc(collection(db, path), newEntry);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, path);
+      }
+
       setText('');
       setMood(null);
       setSelectedDate(new Date()); // Jump to today in history
@@ -89,14 +171,95 @@ export default function App() {
   // Sort by timestamp ascending (morning to night)
   dayEntries.sort((a, b) => a.timestamp - b.timestamp);
 
+  if (!isAuthReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#FDFBF7]">
+        <Loader2 className="w-8 h-8 animate-spin text-[#1A1A1A]" />
+      </div>
+    );
+  }
+
+  const handleLogin = async () => {
+    try {
+      await signInWithGoogle();
+    } catch (error: any) {
+      if (error.code === 'auth/popup-closed-by-user') {
+        console.log('Login popup closed by user.');
+      } else {
+        alert('登入失敗，請稍後再試。');
+        console.error(error);
+      }
+    }
+  };
+
+  if (!user) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-[#FDFBF7] selection:bg-[#EAE7DF] selection:text-[#1A1A1A] p-6">
+        <div className="max-w-md w-full space-y-12 text-center">
+          <div className="space-y-4">
+            <h1 className="text-5xl font-bold tracking-widest text-[#1A1A1A] font-serif">末墨</h1>
+            <p className="text-sm text-[#4A4A4A] tracking-[0.3em] uppercase">LastMemory</p>
+          </div>
+          
+          <div className="space-y-6 bg-white p-8 rounded-2xl border border-[#EAE7DF] shadow-sm">
+            <p className="text-[#4A4A4A] tracking-widest leading-loose font-serif">
+              落筆成史，封存此時。<br />
+              請登入以開啟專屬您的史冊。
+            </p>
+            
+            <button
+              onClick={handleLogin}
+              className="w-full flex items-center justify-center gap-3 px-6 py-4 bg-[#1A1A1A] text-[#FDFBF7] rounded-xl hover:bg-[#2C2C2C] transition-all shadow-sm hover:shadow-md"
+            >
+              <svg className="w-5 h-5" viewBox="0 0 24 24">
+                <path fill="currentColor" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                <path fill="currentColor" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                <path fill="currentColor" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
+                <path fill="currentColor" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
+              </svg>
+              <span className="tracking-widest font-medium">以 Google 帳號登入</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen pb-20 selection:bg-[#EAE7DF] selection:text-[#1A1A1A]">
       {/* Header */}
       <header className="sticky top-0 z-10 bg-[#FDFBF7]/80 backdrop-blur-md border-b border-[#EAE7DF]">
         <div className="max-w-2xl mx-auto px-6 py-4 flex justify-between items-center">
-          <div className="flex items-baseline gap-2">
-            <h1 className="text-2xl font-bold tracking-widest text-[#1A1A1A]">末墨</h1>
-            <span className="text-xs text-[#4A4A4A] tracking-widest uppercase">LastMemory</span>
+          <div className="relative">
+            <button 
+              onClick={() => setShowLogout(!showLogout)}
+              className="flex items-baseline gap-2 hover:opacity-70 transition-opacity"
+            >
+              <h1 className="text-2xl font-bold tracking-widest text-[#1A1A1A]">末墨</h1>
+              <span className="text-xs text-[#4A4A4A] tracking-widest uppercase hidden sm:inline-block">LastMemory</span>
+            </button>
+            
+            <AnimatePresence>
+              {showLogout && (
+                <motion.div
+                  initial={{ opacity: 0, y: -10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -10 }}
+                  className="absolute top-full left-0 mt-2 bg-white border border-[#EAE7DF] rounded-lg shadow-lg py-2 w-48 z-50"
+                >
+                  <div className="px-4 py-2 border-b border-[#EAE7DF] mb-2">
+                    <p className="text-xs text-[#4A4A4A] truncate">{user.email}</p>
+                  </div>
+                  <button
+                    onClick={logout}
+                    className="w-full text-left px-4 py-2 text-sm text-[#C3272B] hover:bg-[#FDFBF7] flex items-center gap-2 transition-colors"
+                  >
+                    <LogOut className="w-4 h-4" />
+                    <span>登出史冊</span>
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
           <div className="flex gap-4">
             <button 

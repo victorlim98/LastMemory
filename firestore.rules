@@ -1,0 +1,93 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users/{userId}/entries
+    // Document ID: auto-generated
+    // Fields:
+    //   - uid: string (required) - The user ID of the author.
+    //   - timestamp: number (required) - The timestamp of the entry in milliseconds.
+    //   - shichenName: string (required) - The name of the traditional Chinese hour (Shichen).
+    //   - mood: string (required, enum: ["凶", "平", "吉"]) - The user's mood.
+    //   - originalText: string (optional) - The original text written by the user.
+    //   - classicalText: string (required) - The translated classical Chinese text.
+    //   - commentary: string (optional) - The AI commentary.
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.uid;
+    }
+    
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid;
+    }
+    
+    function uidNotModified() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == resource.data.uid;
+    }
+    
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+    
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() >= minLen &&
+              request.resource.data[field].size() <= maxLen);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidDiaryEntry() {
+      let data = request.resource.data;
+      let allowedFields = ['uid', 'timestamp', 'shichenName', 'mood', 'originalText', 'classicalText', 'commentary'];
+      
+      return data.keys().hasOnly(allowedFields) &&
+             hasRequiredFields(['uid', 'timestamp', 'shichenName', 'mood', 'classicalText']) &&
+             data.uid is string && data.uid.size() > 0 && data.uid.size() < 128 &&
+             data.timestamp is number && data.timestamp > 0 &&
+             data.shichenName is string && data.shichenName.size() > 0 && data.shichenName.size() < 10 &&
+             data.mood in ['凶', '平', '吉'] &&
+             isValidOptionalString('originalText', 0, 5000) &&
+             data.classicalText is string && data.classicalText.size() > 0 && data.classicalText.size() < 5000 &&
+             isValidOptionalString('commentary', 0, 5000);
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /users/{userId}/entries/{entryId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && 
+                    isValidDiaryEntry() && 
+                    uidUnchanged();
+      allow update: if isOwner(userId) && 
+                    isDocOwner() &&
+                    isValidDiaryEntry() && 
+                    uidNotModified() &&
+                    request.resource.data.timestamp == resource.data.timestamp; // timestamp is immutable
+      allow delete: if isOwner(userId) && isDocOwner();
+    }
+  }
+}
